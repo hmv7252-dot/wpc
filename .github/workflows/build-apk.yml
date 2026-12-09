@@ -25,15 +25,50 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36.1 build-tools;36.0.0'
 
-      - name: Accept Android SDK licenses
+      - name: Ensure Android SDK licenses are accepted
+        shell: bash
         run: |
           set +o pipefail
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          SDKMANAGER="$(command -v sdkmanager || echo "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager")"
+          if [[ -x "$SDKMANAGER" ]]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Detect Gradle version from wrapper properties
+        id: gradle_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_VER="9.3.1"
+          if [[ -f "gradle/wrapper/gradle-wrapper.properties" ]]; then
+            FOUND_VER="$(sed -nE 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-(bin|all)\.zip.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)"
+            if [[ -n "$FOUND_VER" ]]; then
+              GRADLE_VER="$FOUND_VER"
+            fi
+          fi
+          echo "Using Gradle version: ${GRADLE_VER}"
+          echo "version=${GRADLE_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gradle_meta.outputs.version }}
+
+      - name: Ensure Gradle wrapper is present and executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "./gradlew" || ! -f "gradle/wrapper/gradle-wrapper.jar" ]]; then
+            echo "Gradle wrapper files missing in repository — generating wrapper for Gradle ${{ steps.gradle_meta.outputs.version }}..."
+            gradle wrapper --gradle-version "${{ steps.gradle_meta.outputs.version }}"
+          fi
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
 
       - name: Detect Android application module
         id: detect_module
@@ -43,14 +78,15 @@ jobs:
           APP_MODULE=""
 
           while IFS= read -r gradle_file; do
-            # Match direct plugin IDs or Version Catalog aliases for com.android.application
-            if grep -Eq '(com\.android\.application|plugins\.android\.application)' "$gradle_file"; then
-              dir_path="$(dirname "$gradle_file")"
-              dir_path="${dir_path#./}"
-              if [[ "$dir_path" != "." ]]; then
-                APP_MODULE="$dir_path"
-                break
-              fi
+            dir_path="$(dirname "$gradle_file")"
+            dir_path="${dir_path#./}"
+            if [[ "$dir_path" == "." ]]; then
+              continue
+            fi
+            # Match applied com.android.application plugin (direct ID or Version Catalog alias), excluding 'apply false'
+            if grep -E '(com\.android\.application|plugins\.android\.application)' "$gradle_file" | grep -vq 'apply false'; then
+              APP_MODULE="$dir_path"
+              break
             fi
           done < <(find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" \) -not -path "./build/*" -not -path "*/build/*" | sort)
 
@@ -59,59 +95,69 @@ jobs:
             exit 1
           fi
 
-          APK_GLOB="${APP_MODULE}/build/outputs/apk/debug/*.apk"
           echo "Detected Android application module: ${APP_MODULE}"
-          echo "APK output glob: ${APK_GLOB}"
           echo "module_dir=${APP_MODULE}" >> "$GITHUB_OUTPUT"
-          echo "apk_glob=${APK_GLOB}" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare debug signing keystore
+      - name: Prepare debug signing keystore and secrets placeholder
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f "debug.keystore" ]]; then
-            if [[ -f "debug.keystore.base64" ]]; then
-              echo "Decoding debug.keystore from debug.keystore.base64..."
-              tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
-            else
-              echo "Generating standard Android debug.keystore..."
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [[ ! -f ".env" && ! -f ".env.example" ]]; then
+            touch .env.example
           fi
 
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x ./gradlew
+          if [[ ! -f "debug.keystore" && -f "debug.keystore.base64" ]]; then
+            echo "Decoding debug.keystore from debug.keystore.base64..."
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+
+          if [[ ! -f "debug.keystore" ]] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "Generating standard Android debug.keystore..."
+            rm -f debug.keystore
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Verify generated Debug APK
+      - name: Locate and verify generated Debug APK
+        id: verify_apk
         shell: bash
         run: |
           set -euo pipefail
           MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
-          APK_DIR="${MODULE_DIR}/build/outputs/apk/debug"
+          PRIMARY_GLOB="${MODULE_DIR}/build/outputs/apk/debug/*.apk"
           shopt -s nullglob
-          APKS=("${APK_DIR}"/*.apk)
-          if [[ ${#APKS[@]} -eq 0 ]]; then
-            echo "::error::No Debug APK found in ${APK_DIR}"
-            exit 1
+          APKS=(${PRIMARY_GLOB})
+
+          if [[ ${#APKS[@]} -gt 0 ]]; then
+            echo "Found Debug APK(s) at ${PRIMARY_GLOB}:"
+            ls -lh "${APKS[@]}"
+            echo "apk_path=${PRIMARY_GLOB}" >> "$GITHUB_OUTPUT"
+          else
+            # Fallback for flavored debug APKs under <module>/build/outputs/apk/**/debug/*.apk
+            mapfile -t FLAVOR_APKS < <(find "${MODULE_DIR}/build/outputs/apk" -type f -name "*debug*.apk" 2>/dev/null | sort)
+            if [[ ${#FLAVOR_APKS[@]} -eq 0 ]]; then
+              echo "::error::No Debug APK was generated under ${MODULE_DIR}/build/outputs/apk"
+              exit 1
+            fi
+            echo "Found flavored Debug APK(s):"
+            ls -lh "${FLAVOR_APKS[@]}"
+            echo "apk_path=${MODULE_DIR}/build/outputs/apk/**/debug/*.apk" >> "$GITHUB_OUTPUT"
           fi
-          echo "Generated Debug APK(s):"
-          ls -lh "${APKS[@]}"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: slide-master-debug-apk
-          path: ${{ steps.detect_module.outputs.apk_glob }}
+          path: ${{ steps.verify_apk.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 30

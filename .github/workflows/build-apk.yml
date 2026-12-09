@@ -1,0 +1,117 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Detect Android application module
+        id: detect_module
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_MODULE=""
+
+          while IFS= read -r gradle_file; do
+            # Match direct plugin IDs or Version Catalog aliases for com.android.application
+            if grep -Eq '(com\.android\.application|plugins\.android\.application)' "$gradle_file"; then
+              dir_path="$(dirname "$gradle_file")"
+              dir_path="${dir_path#./}"
+              if [[ "$dir_path" != "." ]]; then
+                APP_MODULE="$dir_path"
+                break
+              fi
+            fi
+          done < <(find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" \) -not -path "./build/*" -not -path "*/build/*" | sort)
+
+          if [[ -z "$APP_MODULE" ]]; then
+            echo "::error::Could not detect an Android application module (com.android.application)."
+            exit 1
+          fi
+
+          APK_GLOB="${APP_MODULE}/build/outputs/apk/debug/*.apk"
+          echo "Detected Android application module: ${APP_MODULE}"
+          echo "APK output glob: ${APK_GLOB}"
+          echo "module_dir=${APP_MODULE}" >> "$GITHUB_OUTPUT"
+          echo "apk_glob=${APK_GLOB}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare debug signing keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "debug.keystore" ]]; then
+            if [[ -f "debug.keystore.base64" ]]; then
+              echo "Decoding debug.keystore from debug.keystore.base64..."
+              tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              echo "Generating standard Android debug.keystore..."
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify generated Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
+          APK_DIR="${MODULE_DIR}/build/outputs/apk/debug"
+          shopt -s nullglob
+          APKS=("${APK_DIR}"/*.apk)
+          if [[ ${#APKS[@]} -eq 0 ]]; then
+            echo "::error::No Debug APK found in ${APK_DIR}"
+            exit 1
+          fi
+          echo "Generated Debug APK(s):"
+          ls -lh "${APKS[@]}"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slide-master-debug-apk
+          path: ${{ steps.detect_module.outputs.apk_glob }}
+          if-no-files-found: error
+          retention-days: 30

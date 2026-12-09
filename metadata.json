@@ -1,0 +1,6 @@
+{
+  "name": "WPC Sheet Calc",
+  "description": "Industrial WPC/PVC sheet weight and square footage calculator with live spreadsheet rows, density presets, validation, PDF, Excel, and print export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
